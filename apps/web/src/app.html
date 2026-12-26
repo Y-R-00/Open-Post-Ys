@@ -1,0 +1,373 @@
+<!doctype html>
+
+<html lang="%paraglide.lang%" dir="%paraglide.dir%">
+	<head>
+		<meta charset="utf-8" />
+		<link rel="icon" type="image/svg+xml" href="/assets/brand/icon.svg" />
+		<meta
+			name="viewport"
+			content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+		/>
+		<link rel="manifest" href="/manifest.webmanifest" />
+		<link rel="apple-touch-icon" href="/assets/brand/apple-touch-icon.png" />
+		<meta name="theme-color" content="#faf9f7" />
+		<script>
+			if (location.pathname === '/connect') {
+				const token = location.hash.startsWith('#link=') ? location.hash.slice(6) : '';
+				const state = new URLSearchParams(location.search).get('zernio_state');
+				history.replaceState(history.state, '', location.pathname);
+				if (/^[a-f0-9]{64}$/.test(token)) window.openPostConnection = { token };
+				else if (state && /^[a-f0-9-]{36}$/.test(state)) window.openPostConnection = { state };
+			}
+			// The token leaves the address before routing, history or analytics see it.
+			if (location.pathname === '/approve' && location.hash.startsWith('#link=')) {
+				const token = location.hash.slice(6);
+				history.replaceState(history.state, '', location.pathname);
+				if (/^[a-f0-9]{64}$/.test(token)) window.openPostReviewLink = token;
+			}
+			// Remove the invitation before routing or analytics. Fragments never
+			// reach the HTTP request. Only the server can admit a signup.
+			if (location.pathname === '/register' && location.hash.startsWith('#signup=')) {
+				const code = location.hash.slice('#signup='.length);
+				history.replaceState(history.state, '', location.pathname + location.search);
+				if (/^[a-f0-9]{64}$/.test(code)) {
+					document.cookie = `__Secure-openpost_signup=${code}; Path=/api/v1/auth; Secure; SameSite=Lax; Max-Age=7200`;
+				}
+			}
+
+			// What this browser remembers decides how it starts. lib/start-writing.ts takes over from here.
+			let startWorkspace;
+			let startsInComposer = false;
+			try {
+				// A new post someone asked for stays through a refresh or Back. Any other page load opens
+				// the start page they chose. /compose asks for one by its address, also in a new tab.
+				const [load] = performance.getEntriesByType('navigation');
+				const fromApp = document.referrer.startsWith(location.origin + '/');
+				if (location.pathname === '/compose')
+					sessionStorage.setItem('openpost-composer-open', 'true');
+				else if (location.pathname !== '/' || (load?.type === 'navigate' && !fromApp))
+					sessionStorage.removeItem('openpost-composer-open');
+				startWorkspace = JSON.parse(localStorage.getItem('openpost_current_workspace'));
+				const landing = localStorage.getItem('openpost-landing');
+				startsInComposer =
+					location.pathname === '/' &&
+					Boolean(startWorkspace?.can_edit) &&
+					!startWorkspace.review_only_access &&
+					!new URLSearchParams(location.search).has('tool_draft') &&
+					(location.search !== '' ||
+						(landing !== 'today' && landing !== 'posts') ||
+						sessionStorage.getItem('openpost-composer-open') === 'true');
+			} catch {}
+			// The app's first reads run beside its downloads instead of after them.
+			// lib/start-reads.ts hands each one to the app's own request for that address.
+			if (startWorkspace?.id && location.pathname !== '/preview') {
+				const id = encodeURIComponent(startWorkspace.id);
+				const paths = ['/app/bootstrap?preferred_workspace_id=' + id];
+				if (startsInComposer && !new URLSearchParams(location.search).has('workspace_id'))
+					paths.push(
+						'/accounts?workspace_id=' + id,
+						'/social-sets?workspace_id=' + id,
+						'/voice-profiles?workspace_id=' + id,
+						'/posting-schedules/next-slot?workspace_id=' + id,
+						'/workspaces/' + id + '/setup',
+						'/capabilities'
+					);
+				window.openPostStartReads = {};
+				for (const path of paths) {
+					const response = fetch('/api/v1' + path, { credentials: 'include' });
+					response.catch(() => {});
+					window.openPostStartReads['/api/v1' + path] = response;
+				}
+			}
+
+			// The service worker opens this address from the copy it kept. After a release, or when a
+			// proxy wants a new sign-in, that copy is out of date and the server's page takes its place,
+			// unless someone is already using this one.
+			if (location.pathname === '/' && navigator.serviceWorker?.controller) {
+				let inUse = false;
+				for (const type of ['pointerdown', 'keydown', 'input'])
+					addEventListener(type, () => (inUse = true), { capture: true, once: true });
+				fetch('/_app/version.json', { cache: 'no-store', redirect: 'manual' })
+					.then(async (answer) => {
+						if (answer.status >= 500) return;
+						const current = answer.ok ? await answer.json().catch(() => null) : null;
+						if (current?.version === '%sveltekit.version%') return;
+						const startedOver = Number(sessionStorage.getItem('openpost-started-over'));
+						if (inUse || performance.now() > 3_000 || Date.now() - startedOver < 10_000) return;
+						sessionStorage.setItem('openpost-started-over', String(Date.now()));
+						await (await caches.open('openpost-pages-2')).delete('/');
+						location.reload();
+					})
+					.catch(() => {});
+			}
+
+			// The client-only app cannot inject ModeWatcher's head script before first paint.
+			let preference;
+			try {
+				preference = localStorage.getItem('mode-watcher-mode');
+			} catch {}
+			const dark =
+				preference === 'dark' ||
+				(preference !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+			document.documentElement.classList.toggle('dark', dark);
+			document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+			document.querySelector('meta[name="theme-color"]').content = dark ? '#251f1c' : '#faf9f7';
+			// Reopen in the workspace's own theme. lib/themes/start-theme.ts keeps it.
+			try {
+				const kept = JSON.parse(localStorage.getItem('openpost-start-theme'));
+				const workspace = JSON.parse(localStorage.getItem('openpost_current_workspace'));
+				const start = kept?.workspace === workspace?.id && kept?.schemes[dark ? 'dark' : 'light'];
+				if (start) {
+					const style = document.createElement('style');
+					style.id = 'openpost-start-theme';
+					document.head.append(style);
+					style.sheet.insertRule('html:root:root { background: var(--background) }');
+					for (const [name, value] of Object.entries(start.variables))
+						style.sheet.cssRules[0].style.setProperty(name, value);
+					for (const [name, value] of Object.entries(start.attributes))
+						document.documentElement.setAttribute(name, value);
+					document.querySelector('meta[name="theme-color"]').content =
+						start.variables['--browser-chrome'];
+				}
+			} catch {}
+		</script>
+		<style>
+			/* Paint the canvas even while the app stylesheet is still downloading. */
+			@layer base {
+				html {
+					background: light-dark(oklch(0.985 0.002 80), oklch(0.145 0.008 55));
+				}
+			}
+			#openpost-start-writing {
+				position: fixed;
+				z-index: 1;
+				top: 142px;
+				left: max(264px, calc(50% - 368px));
+				width: 624px;
+				min-height: 168px;
+				max-height: calc(100dvh - 160px);
+				box-sizing: border-box;
+				margin: 0;
+				padding: 12px 16px 12px 0;
+				border: 0;
+				outline: 0;
+				/* The app stylesheet rings every focused text box. This one is the page itself. */
+				box-shadow: none;
+				resize: none;
+				field-sizing: content;
+				color: var(--foreground, CanvasText);
+				caret-color: var(--caret, light-dark(oklch(0.5 0.165 45), oklch(0.72 0.155 45)));
+				background: var(--background, light-dark(oklch(0.985 0.002 80), oklch(0.145 0.008 55)));
+				font:
+					16px/28px system-ui,
+					sans-serif;
+			}
+			#openpost-start-writing[hidden],
+			#openpost-start-frame[hidden] {
+				display: none;
+			}
+			/* The lines of the page the composer opens in, where they were last time. */
+			#openpost-start-frame i {
+				position: fixed;
+				z-index: 1;
+				box-sizing: border-box;
+				border: 0 solid var(--border, light-dark(oklch(0.905 0.006 70), oklch(0.28 0.011 70)));
+				pointer-events: none;
+			}
+			#openpost-start-frame [data-part='sidebar'] {
+				background: var(--sidebar, light-dark(oklch(0.975 0.005 70), oklch(0.135 0.007 70)));
+			}
+			#openpost-start-frame [data-part='preview'] {
+				background: color-mix(
+					in oklab,
+					var(--muted, light-dark(oklch(0.955 0.005 70), oklch(0.25 0.009 70))) 20%,
+					transparent
+				);
+			}
+			#openpost-start-writing::placeholder {
+				color: var(--muted-foreground, GrayText);
+				opacity: 1;
+			}
+			/* The text box is the start screen. The loading mark would only compete with it. */
+			[data-start-writing] [data-slot='app-loading'] {
+				opacity: 0;
+			}
+		</style>
+	</head>
+
+	<body data-sveltekit-preload-data="hover">
+		<script>
+			// Words typed before the app is here go into a real text box, so the browser handles
+			// input methods, pasting and shortcuts as usual. On touch it would open the keyboard.
+			if (startsInComposer && matchMedia('(pointer: fine)').matches) {
+				const field = document.createElement('textarea');
+				field.id = 'openpost-start-writing';
+				field.autocomplete = 'off';
+				field.dir = 'auto';
+				field.className = 'ph-no-capture';
+				try {
+					const place = JSON.parse(localStorage.getItem('openpost-start-editor'));
+					field.placeholder = place.placeholder;
+					field.setAttribute('aria-label', place.placeholder);
+					field.dir = place.dir ?? '';
+					if (place.window === innerWidth) {
+						Object.assign(field.style, place.style);
+						const frame = document.createElement('div');
+						frame.id = 'openpost-start-frame';
+						frame.ariaHidden = 'true';
+						for (const { part, style } of place.frame) {
+							const line = document.createElement('i');
+							line.dataset.part = part;
+							Object.assign(line.style, style);
+							frame.append(line);
+						}
+						document.body.append(frame);
+					}
+				} catch {}
+				window.openPostStart = { composing: false, files: [] };
+				field.addEventListener('compositionstart', () => {
+					window.openPostStart.composing = true;
+				});
+				field.addEventListener('compositionend', () => {
+					window.openPostStart.composing = false;
+				});
+				field.addEventListener('paste', (event) => {
+					if (!event.clipboardData.files.length) return;
+					event.preventDefault();
+					window.openPostStart.files.push(...event.clipboardData.files);
+				});
+				document.documentElement.dataset.startWriting = '';
+				document.body.append(field);
+				field.focus({ preventScroll: true });
+			}
+		</script>
+		<!-- Stylesheets hold back what follows them, so they come after the text box. -->
+		%sveltekit.head%
+
+		<!-- scripts/start-files.mjs lists what a signed-in start needs next to the entry files. -->
+		<script type="application/json" id="openpost-start-files">
+			[]
+		</script>
+		<script>
+			{
+				const list = document.getElementById('openpost-start-files');
+				const wanted =
+					list.dataset.page !== 'composer' ||
+					startsInComposer ||
+					location.pathname.startsWith('/publications/');
+				const files = startWorkspace && wanted ? JSON.parse(list.textContent) : [];
+				// The app waits for its language before it renders, so that comes first.
+				const language = document.cookie.match(/(?:^|; )PARAGLIDE_LOCALE=([^;]+)/)?.[1];
+				const words = JSON.parse(list.dataset.languages ?? '{}')[language];
+				if (words) files.unshift(words);
+				for (const file of files) {
+					const link = document.createElement('link');
+					link.href = '/_app/immutable/' + file;
+					// The app asks for its files this way. A copy asked for in another way is thrown away.
+					link.crossOrigin = '';
+					if (file.endsWith('.css')) {
+						link.rel = 'preload';
+						link.as = 'style';
+					} else link.rel = 'modulepreload';
+					document.head.append(link);
+				}
+			}
+		</script>
+		<template id="startup-error">
+			<main
+				data-testid="app-startup-error"
+				style="
+					position: fixed;
+					inset: 0;
+					overflow: auto;
+					display: grid;
+					place-content: safe center;
+					gap: 1rem;
+					padding: 1.5rem;
+					text-align: center;
+					font-family: system-ui, sans-serif;
+				"
+			>
+				<h1
+					id="startup-title"
+					style="margin: 0; font-size: 1.25rem; font-weight: 600; text-wrap: balance"
+				>
+					%startup.title%
+				</h1>
+				<button
+					type="button"
+					aria-describedby="startup-title"
+					style="
+						justify-self: center;
+						min-height: 44px;
+						padding: 0.5rem 1rem;
+						border: 1px solid currentColor;
+						border-radius: 0.5rem;
+						background: none;
+						color: inherit;
+						font: inherit;
+						cursor: pointer;
+					"
+				>
+					%startup.retry%
+				</button>
+			</main>
+		</template>
+		<script>
+			// SvelteKit imports the entry modules before any client hooks can run.
+			{
+				const template = document.getElementById('startup-error');
+				const show = (title, label) => {
+					const main = template.content.querySelector('main').cloneNode(true);
+					const heading = main.querySelector('h1');
+					const retry = main.querySelector('button');
+					if (title) heading.textContent = title;
+					if (label) retry.textContent = label;
+					retry.addEventListener('click', () => location.reload());
+					// Words typed meanwhile stay readable until the person chooses to reload.
+					const written = document.getElementById('openpost-start-writing');
+					document.body.replaceChildren(main, ...(written?.value ? [written] : []));
+					retry.focus();
+				};
+				// A dropped download is usually over in a moment, so the page tries again by
+				// itself twice. The count outlives the reload and clears once the app starts.
+				const triesKey = 'openpost:startup-tries';
+				let settled = false;
+				const onFailure = (event) => {
+					const message = event.reason?.message;
+					if (typeof message !== 'string' || settled) return;
+					if (
+						!message.includes('/_app/immutable/entry/') &&
+						!message.includes('Importing a module script failed')
+					)
+						return;
+					settled = true;
+					try {
+						const tries = Number(sessionStorage.getItem(triesKey)) || 0;
+						const written = document.getElementById('openpost-start-writing')?.value;
+						if (navigator.onLine && tries < 2 && !written) {
+							sessionStorage.setItem(triesKey, String(tries + 1));
+							setTimeout(() => location.reload(), 300 + tries * 1200);
+							return;
+						}
+						sessionStorage.removeItem(triesKey);
+					} catch {
+						// Without storage a reload could repeat forever, so the person decides.
+					}
+					show();
+				};
+				window.addEventListener('unhandledrejection', onFailure);
+				window.openPostStartup = {
+					show,
+					disconnect: () => {
+						window.removeEventListener('unhandledrejection', onFailure);
+						try {
+							sessionStorage.removeItem(triesKey);
+						} catch {}
+					}
+				};
+			}
+		</script>
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>

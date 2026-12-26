@@ -1,0 +1,497 @@
+<script lang="ts">
+	import { segments } from '@openpost/ui/motion';
+	import { readQueryErrorMessage } from '#lib/query/error-message.ts';
+	import { tick, untrack } from 'svelte';
+	import { page } from '$app/state';
+	import * as Dialog from '@openpost/ui/components/dialog';
+	import { Button } from '@openpost/ui/components/button';
+	import { Checkbox } from '@openpost/ui/components/checkbox';
+	import { Textarea } from '@openpost/ui/components/textarea';
+	import * as RadioGroup from '@openpost/ui/components/radio-group';
+	import InlineNotice from '#lib/components/inline-notice.svelte';
+	import ZoomableImage from './zoomable-image.svelte';
+	import FeedbackMarkArea from '#lib/components/feedback-mark-area.svelte';
+	import { client } from '#lib/api/client.ts';
+	import type { components } from '#lib/api/types.js';
+	import {
+		feedbackDiagnostics,
+		type FeedbackDiagnosticsSnapshot
+	} from '#lib/feedback-diagnostics.ts';
+	import {
+		captureViewport,
+		encodeShot,
+		markShot,
+		type FeedbackArea,
+		type FeedbackShot
+	} from '#lib/feedback-capture.ts';
+	import { isFeedbackShortcut } from '#lib/shortcuts.ts';
+	import { ui } from '#lib/stores/ui.svelte.ts';
+	import { workspaceCtx } from '#lib/stores/workspace.svelte.ts';
+	import { m } from '#lib/paraglide/messages.js';
+	import { ProtectedIcon, ThemeIcon } from '@openpost/ui/themes/icons/index';
+	import { createQuery } from '@tanstack/svelte-query';
+	import { feedbackConfigQueryOptions } from '@openpost/query-catalog';
+	import { feedbackQueryAPI } from '#lib/query/feedback.ts';
+	import { queryClient } from '#lib/query/client.ts';
+	import Disclosure from '#lib/components/disclosure.svelte';
+
+	type FeedbackCategory = 'bug' | 'idea';
+	// Send feedback first freezes the page as a picture, then lets the person
+	// drag over the part they mean, and only then opens the form. Nothing
+	// leaves the browser until they send it.
+	type Step = 'idle' | 'capturing' | 'marking' | 'writing';
+
+	const DEFAULT_MAX_SCREENSHOT_BYTES = 1_048_576;
+
+	let step = $state<Step>('idle');
+	let shot = $state.raw<FeedbackShot | null>(null);
+	let area = $state.raw<FeedbackArea | null>(null);
+	let remarking = false;
+	let returnFocus: HTMLElement | null = null;
+	let sending = $state(false);
+	let error = $state('');
+	let sentTo = $state('');
+	let category = $state<FeedbackCategory>('bug');
+	let message = $state('');
+	let screenshotDataURL = $state('');
+	let screenshotError = $state('');
+	let diagnosticsPreview = $state<FeedbackDiagnosticsSnapshot | null>(null);
+	let recentProblems = $state(0);
+	const feedbackConfigQuery = createQuery(() => ({
+		...feedbackConfigQueryOptions(feedbackQueryAPI),
+		enabled: ui.isFeedbackOpen
+	}));
+	const config = $derived.by(() => {
+		const data = feedbackConfigQuery.data;
+		return data ? { ...data, diagnostic_categories: data.diagnostic_categories ?? [] } : null;
+	});
+	const loading = $derived(feedbackConfigQuery.isPending || feedbackConfigQuery.isFetching);
+	const visibleError = $derived(error || (readQueryErrorMessage(feedbackConfigQuery.error) ?? ''));
+	const dialogOpen = $derived(ui.isFeedbackOpen && step === 'writing');
+
+	$effect(() => {
+		const requested = ui.isFeedbackOpen;
+		untrack(() => {
+			if (requested && step === 'idle') void start();
+			if (!requested && step !== 'idle') finish();
+		});
+	});
+
+	async function start() {
+		step = 'capturing';
+		returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		if (sentTo) resetForm();
+		diagnosticsPreview = null;
+		error = '';
+		screenshotError = '';
+		shot = null;
+		area = null;
+		remarking = false;
+		clearScreenshot();
+		recentProblems = feedbackDiagnostics.problemCount();
+		// Two frames, so the menu or palette that started this is painted away
+		// before the page is drawn.
+		await tick();
+		await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+		const [captured, loadedConfig] = await Promise.all([
+			captureViewport(),
+			queryClient.ensureQueryData(feedbackConfigQueryOptions(feedbackQueryAPI)).catch(() => null)
+		]);
+		if (!ui.isFeedbackOpen || step !== 'capturing') return;
+		shot = captured;
+		if (!captured) screenshotError = m.feedback_screenshot_failed();
+		step = captured && loadedConfig?.enabled ? 'marking' : 'writing';
+	}
+
+	function finish() {
+		step = 'idle';
+		shot = null;
+		area = null;
+		clearScreenshot();
+		const target = returnFocus;
+		returnFocus = null;
+		requestAnimationFrame(() => {
+			if (target?.isConnected) target.focus();
+		});
+	}
+
+	function onkeydown(event: KeyboardEvent) {
+		if (!isFeedbackShortcut(event)) return;
+		event.preventDefault();
+		ui.openFeedback();
+	}
+
+	function handleOpenChange(isOpen: boolean) {
+		if (!isOpen && step === 'writing' && !sending) ui.closeFeedback();
+	}
+
+	function markAgain() {
+		remarking = true;
+		step = 'marking';
+	}
+
+	function finishMarking(next: FeedbackArea | null) {
+		area = next;
+		remarking = false;
+		applyScreenshot();
+		step = 'writing';
+	}
+
+	function skipScreenshot() {
+		area = null;
+		remarking = false;
+		clearScreenshot();
+		step = 'writing';
+	}
+
+	function cancelMarking() {
+		if (remarking) {
+			remarking = false;
+			step = 'writing';
+		} else {
+			ui.closeFeedback();
+		}
+	}
+
+	function applyScreenshot() {
+		if (!shot) return;
+		const marked = markShot(shot, area);
+		const encoded = encodeShot(
+			marked,
+			config?.max_screenshot_bytes ?? DEFAULT_MAX_SCREENSHOT_BYTES
+		);
+		if (!encoded) {
+			clearScreenshot();
+			screenshotError = m.feedback_screenshot_failed();
+			return;
+		}
+		screenshotError = '';
+		screenshotDataURL = encoded.dataURL;
+	}
+
+	function clearScreenshot() {
+		screenshotDataURL = '';
+	}
+
+	function resetForm() {
+		sentTo = '';
+		error = '';
+		category = 'bug';
+		message = '';
+		diagnosticsPreview = null;
+		clearScreenshot();
+	}
+
+	async function submit() {
+		if (!config?.recipient || sending) return;
+		if (!message.trim()) {
+			error = m.feedback_message_required();
+			return;
+		}
+		sending = true;
+		error = '';
+		try {
+			const encodedScreenshot = screenshotDataURL.split(',', 2)[1] ?? '';
+			const body: components['schemas']['SubmitFeedbackInputBody'] = {
+				category,
+				recipient: config.recipient,
+				message: message.trim()
+			};
+			const workspaceID = workspaceCtx.currentWorkspace?.id;
+			if (config.includes_sender && workspaceID) body.workspace_id = workspaceID;
+			if (encodedScreenshot) {
+				body.screenshot = { mime_type: 'image/jpeg', data: encodedScreenshot };
+			}
+			if (diagnosticsPreview) body.diagnostics = diagnosticsPreview;
+			const {
+				data,
+				error: submitError,
+				response
+			} = await client.POST('/feedback', {
+				body
+			});
+			if (response.status === 409) {
+				await feedbackConfigQuery.refetch();
+				error = m.feedback_recipient_changed();
+				return;
+			}
+			if (!data) {
+				throw new Error(submitError?.detail || m.feedback_send_failed());
+			}
+			sentTo = data.recipient;
+		} catch (cause) {
+			error = cause instanceof Error ? cause.message : m.feedback_send_failed();
+		} finally {
+			sending = false;
+		}
+	}
+</script>
+
+<svelte:window {onkeydown} />
+
+{#if step === 'capturing'}
+	<div
+		data-feedback-ignore
+		role="status"
+		class="pointer-events-none fixed start-1/2 bottom-6 z-100 flex -translate-x-1/2 items-center rounded-full border bg-popover px-4 py-2 text-sm text-popover-foreground shadow-lg rtl:translate-x-1/2"
+	>
+		<ProtectedIcon icon="loading" class="me-2 size-4 animate-spin motion-reduce:animate-none" />
+		{m.feedback_screenshot_capturing()}
+	</div>
+{:else if step === 'marking' && shot}
+	<FeedbackMarkArea
+		{shot}
+		onMark={finishMarking}
+		onSkip={skipScreenshot}
+		onCancel={cancelMarking}
+	/>
+{/if}
+
+<Dialog.Root open={dialogOpen} onOpenChange={handleOpenChange}>
+	<Dialog.Content
+		mobileLayout="fullscreen"
+		class="flex flex-col overflow-y-auto sm:max-w-lg"
+		showCloseButton={!sending}
+		escapeKeydownBehavior={sending ? 'ignore' : 'close'}
+		interactOutsideBehavior={sending ? 'ignore' : 'close'}
+		data-feedback-ignore
+		overlayProps={{ 'data-feedback-ignore': '' }}
+	>
+		<Dialog.Header>
+			<Dialog.Title>{m.feedback_open()}</Dialog.Title>
+			{#if config?.enabled && config.recipient && !sentTo}
+				<Dialog.Description class="wrap-anywhere">
+					{config.includes_sender
+						? m.feedback_recipient_with_sender({ recipient: config.recipient })
+						: m.feedback_recipient({ recipient: config.recipient })}
+				</Dialog.Description>
+			{/if}
+		</Dialog.Header>
+		{#if config && feedbackConfigQuery.isError}
+			<InlineNotice
+				tone="warning"
+				message={readQueryErrorMessage(feedbackConfigQuery.error) ?? m.feedback_load_failed()}
+			>
+				{#snippet actions()}
+					<Button
+						type="button"
+						variant="outline"
+						size="sm"
+						onclick={() => void feedbackConfigQuery.refetch()}
+					>
+						{m.common_retry()}
+					</Button>
+				{/snippet}
+			</InlineNotice>
+		{/if}
+
+		{#if loading && !config}
+			<div class="flex min-h-40 items-center justify-center text-sm text-muted-foreground">
+				<ProtectedIcon icon="loading" class="me-2 size-4 animate-spin motion-reduce:animate-none" />
+				{m.feedback_loading()}
+			</div>
+		{:else if !config}
+			<InlineNotice tone="error" message={visibleError || m.feedback_load_failed()}>
+				{#snippet actions()}
+					<Button
+						type="button"
+						variant="outline"
+						size="sm"
+						onclick={() => void feedbackConfigQuery.refetch()}
+					>
+						{m.common_retry()}
+					</Button>
+				{/snippet}
+			</InlineNotice>
+		{:else if !config.enabled}
+			<div class="space-y-4 py-2">
+				<InlineNotice tone="info">
+					<p class="font-medium">{m.feedback_disabled_title()}</p>
+					<p class="mt-1 text-muted-foreground">{m.feedback_disabled_body()}</p>
+				</InlineNotice>
+				{#if config.support_url}
+					<Button href={config.support_url} target="_blank" rel="noreferrer">
+						{m.feedback_open_support()}
+						<ThemeIcon role="external-link" class="ms-2 size-4" />
+					</Button>
+				{/if}
+			</div>
+		{:else if sentTo}
+			<div class="space-y-5 py-4 text-center">
+				<ProtectedIcon icon="success" class="mx-auto size-10 text-success" />
+				<div>
+					<h3 class="font-medium">{m.feedback_success_title()}</h3>
+					<p class="mt-1 text-sm text-muted-foreground">
+						{m.feedback_success_body({ recipient: sentTo })}
+					</p>
+				</div>
+				<div class="flex flex-wrap justify-center gap-2">
+					<Button variant="outline" onclick={resetForm}>{m.feedback_send_another()}</Button>
+					<Button onclick={() => ui.closeFeedback()}>{m.common_done()}</Button>
+				</div>
+			</div>
+		{:else}
+			<form
+				class="flex min-h-0 flex-1 flex-col gap-3"
+				onsubmit={(event) => {
+					event.preventDefault();
+					void submit();
+				}}
+			>
+				<fieldset disabled={sending} class="contents">
+					<!-- Chrome stops clipping a fieldset that scrolls once a disclosure in it opens. -->
+					<div class="-mx-1 min-h-0 min-w-0 space-y-3 overflow-y-auto overscroll-contain px-1 py-1">
+						<RadioGroup.Root
+							class="segments grid grid-cols-2 gap-1 rounded-lg bg-muted p-1"
+							{@attach segments}
+							value={category}
+							onValueChange={(value) => (category = value as FeedbackCategory)}
+							aria-label={m.feedback_type()}
+							disabled={sending}
+						>
+							{#each [['bug', m.feedback_category_bug()], ['idea', m.feedback_category_idea()]] as option (option[0])}
+								<label
+									class={[
+										'relative flex min-h-9 cursor-pointer items-center justify-center rounded-md px-3 text-sm font-medium has-[[data-slot=radio-group-item]:focus-visible]:ring-2 has-[[data-slot=radio-group-item]:focus-visible]:ring-ring has-[[data-slot=radio-group-item]:focus-visible]:outline-none pointer-coarse:min-h-11',
+										category === option[0] ? 'text-foreground' : 'text-muted-foreground'
+									]}
+								>
+									<RadioGroup.Item
+										class="absolute inset-0 m-0 size-full cursor-pointer border-0 p-0 opacity-0 after:hidden"
+										value={option[0]}
+										aria-label={option[1]}
+									/>{option[1]}
+								</label>
+							{/each}
+						</RadioGroup.Root>
+
+						<Textarea
+							class="min-h-28"
+							bind:value={message}
+							maxlength={config.max_message_characters}
+							placeholder={category === 'idea'
+								? m.feedback_idea_placeholder()
+								: m.feedback_message_placeholder()}
+							aria-label={m.feedback_message()}
+							required
+						/>
+
+						{#if screenshotDataURL}
+							<div class="overflow-hidden rounded-lg border">
+								<Dialog.Root>
+									<Dialog.Trigger
+										class="relative block w-full cursor-zoom-in bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+										aria-label={m.feedback_screenshot_preview()}
+										disabled={sending}
+									>
+										<img
+											src={screenshotDataURL}
+											alt={m.feedback_screenshot()}
+											class="max-h-[min(20dvh,13rem)] w-full object-contain"
+										/>
+										<span
+											class="absolute end-2 bottom-2 rounded-md border bg-background p-1.5 shadow-sm"
+										>
+											<ProtectedIcon icon="editor-zoom-in" class="size-4" />
+										</span>
+									</Dialog.Trigger>
+									<Dialog.Content
+										class="gap-2 p-3 sm:max-h-[calc(100dvh-2rem)] sm:max-w-[min(90vw,70rem)]"
+									>
+										<Dialog.Header class="min-h-8 justify-center">
+											<Dialog.Title class="pe-10 text-sm">{m.compose_image_preview()}</Dialog.Title>
+										</Dialog.Header>
+										<ZoomableImage src={screenshotDataURL} alt={m.feedback_screenshot()} />
+									</Dialog.Content>
+								</Dialog.Root>
+								<div
+									class="flex flex-wrap items-center justify-between gap-x-1 border-t px-1 py-0.5"
+								>
+									<Button type="button" variant="ghost" size="sm" onclick={markAgain}>
+										<ThemeIcon role="edit" class="size-4" />
+										{m.feedback_mark_again()}
+									</Button>
+									<Button
+										type="button"
+										variant="ghost"
+										size="sm"
+										aria-label={m.feedback_screenshot_remove()}
+										onclick={clearScreenshot}
+									>
+										<ThemeIcon role="remove" class="size-4" />{m.common_remove()}
+									</Button>
+								</div>
+								<p class="px-3 pb-2.5 text-xs leading-5 text-muted-foreground">
+									{m.feedback_screenshot_privacy()}
+								</p>
+							</div>
+						{:else if shot}
+							<Button type="button" variant="outline" size="sm" onclick={markAgain}>
+								<ThemeIcon role="image" class="size-4" />
+								{m.feedback_screenshot()}
+							</Button>
+						{/if}
+						{#if screenshotError}
+							<p class="text-xs text-destructive">{screenshotError}</p>
+						{/if}
+
+						<div class="space-y-2">
+							<label class="flex cursor-pointer items-start gap-3">
+								<Checkbox
+									class="mt-0.5"
+									checked={!!diagnosticsPreview}
+									onCheckedChange={(checked) => {
+										diagnosticsPreview = checked
+											? feedbackDiagnostics.snapshot(page.url.pathname, page.route.id ?? '')
+											: null;
+									}}
+								/>
+								<span>
+									<span class="block text-sm font-medium">{m.feedback_diagnostics()}</span>
+									<span class="mt-0.5 block text-xs leading-5 text-muted-foreground">
+										{#if recentProblems > 0}
+											{m.feedback_diagnostics_recent({ count: recentProblems })}
+										{:else}
+											{m.feedback_diagnostics_summary()}
+										{/if}
+									</span>
+								</span>
+							</label>
+							{#if diagnosticsPreview}
+								<Disclosure
+									summary={m.feedback_diagnostics_preview()}
+									class="ms-7 rounded-md bg-muted/45 p-2 text-xs"
+								>
+									<pre
+										class="mt-2 max-h-40 overflow-auto break-all whitespace-pre-wrap">{JSON.stringify(
+											diagnosticsPreview,
+											null,
+											2
+										)}</pre>
+								</Disclosure>
+							{/if}
+						</div>
+					</div>
+				</fieldset>
+				{#if error}<InlineNotice tone="error" message={error} />{/if}
+				<Dialog.Footer class="shrink-0 border-t pt-3">
+					<Button
+						type="button"
+						variant="outline"
+						disabled={sending}
+						onclick={() => ui.closeFeedback()}
+					>
+						{m.common_cancel()}
+					</Button>
+					<Button type="submit" disabled={sending || !message.trim()}>
+						{#if sending}<ProtectedIcon
+								icon="loading"
+								class="me-2 size-4 animate-spin motion-reduce:animate-none"
+							/>{/if}
+						{sending ? m.feedback_sending() : m.feedback_send()}
+					</Button>
+				</Dialog.Footer>
+			</form>
+		{/if}
+	</Dialog.Content>
+</Dialog.Root>

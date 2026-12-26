@@ -1,0 +1,501 @@
+/*
+ * Speech commands: transcription, edit by text, cleanup and captions. The Speech panel runs
+ * them through the registry and agents call the same command objects, so a cut made from the
+ * panel and one made by an agent go through one code path (`transcript/speech-workflow`).
+ *
+ * Scope: `itemIds` names clips (or their caption layers); without it, `scope` picks the
+ * selection ("clip") or every clip ("timeline", the default).
+ */
+import { z } from 'zod';
+import { downloadBlob } from '@openpost/editor-shared/download-blob';
+import { m } from '#lib/paraglide/messages.js';
+import { writeClipboardText } from '#lib/clipboard.ts';
+import { toUserMessage } from '#lib/errors.ts';
+import { editorSettings } from '../settings/editor-settings.svelte';
+import { editorSession } from '../editor.svelte';
+import { timelineStore } from '../timeline/stores/timeline-store.svelte';
+import { CAPTION_STYLE_PRESETS } from '../typography/caption-style-presets';
+import { TRANSCRIPTION_MODEL_OPTIONS } from '../transcript/engine/models';
+import { CLEANUP_SENSITIVITIES, type CleanupSensitivity } from '../transcript/speech-cleanup';
+import {
+	SHORTENED_PAUSE_SECONDS,
+	type SpeechCleanupCandidate,
+	type SpeechCleanupKind
+} from '../transcript/speech-cleanup-candidates';
+import {
+	correctTranscript,
+	loadTimelineTranscripts,
+	removeTranscriptWords,
+	restoreDeletedWords,
+	timelineTranscript
+} from '../transcript/timeline-transcript.svelte';
+import {
+	analyzeQuietRanges,
+	applySpeechCleanup,
+	findSpeechWords,
+	formatSpeechSeconds,
+	setSpeechCaptions,
+	speechCaptionFile,
+	speechCaptionLayers,
+	speechCleanup,
+	speechPlainText,
+	speechScopeClipIds,
+	styleSpeechCaptions,
+	transcribeSpeech,
+	wordsDurationSeconds,
+	type SpeechCutResult
+} from '../transcript/speech-workflow.svelte';
+import { commandFailure, defineEditorCommand, type EditorCommandResult } from './types';
+
+const scopeShape = {
+	itemIds: z
+		.array(z.string().min(1))
+		.min(1)
+		.optional()
+		.describe('Clip or caption layer ids to act on; omit to use scope'),
+	scope: z
+		.enum(['clip', 'timeline'])
+		.optional()
+		.describe('When itemIds is omitted, act on timeline (default) or clip')
+};
+const sensitivity = z
+	.enum(CLEANUP_SENSITIVITIES)
+	.optional()
+	.describe('Detection sensitivity; defaults to editor setting');
+
+function scopeClips(args: { itemIds?: readonly string[]; scope?: 'clip' | 'timeline' }): string[] {
+	return args.itemIds
+		? speechScopeClipIds('clip', args.itemIds)
+		: speechScopeClipIds(args.scope ?? 'timeline');
+}
+
+/** Caption files are named after the project, as exports are. */
+function captionFileBaseName(): string {
+	const name = (editorSession.project?.name ?? '').replace(/[\\/:*?"<>|]+/g, '-').trim();
+	return name || m.video_editor_transcript();
+}
+
+function scopeWords(args: { itemIds?: readonly string[]; scope?: 'clip' | 'timeline' }) {
+	return timelineTranscript(scopeClips(args));
+}
+
+function needsWords(args: { itemIds?: readonly string[]; scope?: 'clip' | 'timeline' }) {
+	return scopeWords(args).length > 0 || m.video_editor_speech_reason_no_transcript();
+}
+
+function cutResult(result: SpeechCutResult): EditorCommandResult<SpeechCutResult> {
+	if (result.removedSeconds <= 0)
+		return commandFailure('nothing', m.video_editor_speech_nothing_removed(), { tone: 'info' });
+	return {
+		ok: true,
+		...result,
+		changed: true,
+		undoable: true,
+		tone: 'success',
+		notice: m.video_editor_speech_removed({ duration: formatSpeechSeconds(result.removedSeconds) })
+	};
+}
+
+/** Suggestions for the clips in scope, after measuring any missing quiet audio. */
+async function suggestions(
+	args: { itemIds?: readonly string[]; scope?: 'clip' | 'timeline' },
+	level: CleanupSensitivity | undefined,
+	withPauses: boolean
+) {
+	const clips = scopeClips(args);
+	await loadTimelineTranscripts();
+	const words = timelineTranscript(clips);
+	const method = editorSettings.speechCleanupMethod;
+	if (withPauses) await analyzeQuietRanges(new Set(words.map((word) => word.mediaId)), method);
+	return speechCleanup(words, level ?? editorSettings.speechCleanupSensitivity, method);
+}
+
+function cleanupKindCommand(
+	id: string,
+	kind: Exclude<SpeechCleanupKind, 'pause'>,
+	label: () => string,
+	description: string,
+	keywords: readonly string[]
+) {
+	return defineEditorCommand({
+		id,
+		label,
+		scope: 'global',
+		description,
+		keywords,
+		args: z.object({ ...scopeShape, sensitivity }),
+		enabled: (_ctx, args) => needsWords(args),
+		run: async (_ctx, args) => {
+			const found = await suggestions(args, args.sensitivity, false);
+			return cutResult(applySpeechCleanup(found[kind]));
+		}
+	});
+}
+
+export const speechCommands = [
+	defineEditorCommand({
+		id: 'speech.transcribe',
+		label: m.video_editor_speech_transcribe,
+		scope: 'global',
+		description:
+			'Transcribe spoken words locally for itemIds or scope (clip or timeline, default timeline) using Whisper. Optional model, ISO language (empty auto-detects), captions (also create caption layers) and force (re-run). Returns transcribed count and missingSeconds.',
+		keywords: ['voice', 'speech to text', 'whisper', 'stt', 'transcript', 'subtitles'],
+		args: z.object({
+			...scopeShape,
+			model: z
+				.enum(TRANSCRIPTION_MODEL_OPTIONS.map((option) => option.value))
+				.optional()
+				.describe('Whisper model size; defaults to editor setting'),
+			language: z
+				.string()
+				.max(8)
+				.optional()
+				.describe('ISO language code, or empty for auto-detect'),
+			captions: z
+				.boolean()
+				.optional()
+				.describe('Also create or refresh caption layers; default false'),
+			force: z
+				.boolean()
+				.optional()
+				.describe('Re-transcribe even if a transcript already exists; default false')
+		}),
+		enabled: (_ctx, args) => scopeClips(args).length > 0 || m.video_editor_speech_no_clips(),
+		run: async (_ctx, args) => {
+			const language = args.language ?? editorSettings.defaultTranscriptionLanguage;
+			const outcome = await transcribeSpeech({
+				clipIds: scopeClips(args),
+				selection: {
+					model: args.model ?? editorSettings.defaultTranscriptionModel,
+					language: language || undefined,
+					quantization: editorSettings.defaultTranscriptionQuantization
+				},
+				captions: args.captions,
+				force: args.force
+			});
+			if (!outcome.ok)
+				return commandFailure(outcome.code, outcome.message, {
+					silent: outcome.code === 'aborted'
+				});
+			// Missing speech is never reported as success; the panel shows the same notice.
+			return {
+				ok: true,
+				transcribed: outcome.transcribed,
+				missingSeconds: outcome.missingSeconds,
+				changed: true,
+				tone: outcome.missingSeconds > 0 ? ('info' as const) : ('success' as const),
+				notice:
+					outcome.missingSeconds > 0
+						? m.video_editor_transcript_missing_speech({
+								seconds: Math.round(outcome.missingSeconds)
+							})
+						: m.video_editor_speech_transcribed()
+			};
+		}
+	}),
+	defineEditorCommand({
+		id: 'speech.removeWords',
+		palette: false,
+		label: m.video_editor_speech_delete,
+		scope: 'global',
+		description:
+			'Cut spoken words from clips by wordIds, a text phrase (occurrence first or all, default first), or timeline startSeconds/endSeconds, rippling later clips left to close gaps. Requires transcripts; returns removedSeconds and removedCount.',
+		keywords: ['cut', 'delete speech', 'text based editing', 'ripple', 'transcript'],
+		args: z.object({
+			...scopeShape,
+			wordIds: z
+				.array(z.string().min(1))
+				.min(1)
+				.optional()
+				.describe('Word ids from transcript_inspect'),
+			text: z.string().min(1).optional().describe('Spoken phrase to match and cut'),
+			occurrence: z
+				.enum(['first', 'all'])
+				.default('first')
+				.describe('Remove first match or all matches of text; default first'),
+			startSeconds: z.number().nonnegative().optional().describe('Timeline range start in seconds'),
+			endSeconds: z.number().positive().optional().describe('Timeline range end in seconds')
+		}),
+		// Agents may cut before any panel has loaded the transcripts.
+		prepare: () => loadTimelineTranscripts(),
+		enabled: (_ctx, args) => needsWords(args),
+		run: (_ctx, args) => {
+			const words = findSpeechWords(scopeWords(args), args);
+			if (words.length === 0)
+				return commandFailure('no-words', m.video_editor_speech_reason_no_words());
+			const seconds = wordsDurationSeconds(words);
+			const result = removeTranscriptWords(words);
+			if (result.removedItemCount === 0)
+				return commandFailure('locked', m.video_editor_transcript_cut_unavailable());
+			return cutResult({ removedSeconds: seconds, removedCount: words.length });
+		}
+	}),
+	defineEditorCommand({
+		id: 'speech.correctWords',
+		label: m.video_editor_speech_correct,
+		scope: 'global',
+		description:
+			'Replace the transcript text for contiguous wordIds from one clip without cutting video or moving clips. Updates synced captions automatically.',
+		keywords: ['fix typo', 'edit transcript', 'spelling', 'subtitles', 'rename word'],
+		args: z.object({
+			wordIds: z.array(z.string().min(1)).min(1).describe('Word ids from one clip to rewrite'),
+			text: z.string().trim().min(1).describe('Corrected replacement text')
+		}),
+		run: async (_ctx, args) => {
+			const words = findSpeechWords(timelineTranscript(), { wordIds: args.wordIds });
+			if (words.length === 0)
+				return commandFailure('no-words', m.video_editor_speech_reason_no_words());
+			try {
+				if (!(await correctTranscript(words, args.text)))
+					return commandFailure('mixed-media', m.video_editor_speech_correct_one_clip());
+			} catch {
+				return commandFailure('failed', m.video_editor_transcript_correct_failed());
+			}
+			return { ok: true, changed: true };
+		}
+	}),
+	defineEditorCommand({
+		id: 'speech.restoreWords',
+		label: m.video_editor_speech_restore,
+		scope: 'global',
+		description:
+			'Restore transcript words previously cut between two adjacent split pieces (leftItemId and rightItemId), expanding the clip back across the deleted gap. Does not ripple unrelated tracks.',
+		keywords: ['uncut', 'recover', 'bring back', 'undo speech cut', 'rejoin'],
+		args: z.object({
+			leftItemId: z.string().min(1).describe('Clip piece immediately before the deleted words'),
+			rightItemId: z.string().min(1).describe('Clip piece immediately after the deleted words')
+		}),
+		run: (_ctx, args) =>
+			restoreDeletedWords(args)
+				? { ok: true, changed: true }
+				: commandFailure('unavailable', m.video_editor_speech_restore_unavailable())
+	}),
+	cleanupKindCommand(
+		'speech.removeFillers',
+		'filler',
+		m.video_editor_speech_remove_fillers,
+		'Automatically find and cut filler words (such as um, uh, like) in itemIds or scope (default timeline) at optional sensitivity, rippling later clips left to close gaps. Requires transcripts; use speech.suggestCleanup to preview first.',
+		['um', 'uh', 'like', 'clean speech', 'cut', 'ripple']
+	),
+	defineEditorCommand({
+		id: 'speech.shortenPauses',
+		label: m.video_editor_speech_shorten_pauses,
+		scope: 'global',
+		description:
+			'Automatically shorten silent pauses between words in itemIds or scope (default timeline) down to keepSeconds (default 0.3; 0 removes completely), rippling later clips left. Requires transcripts; returns removedSeconds and removedCount.',
+		keywords: ['silence', 'dead air', 'gaps', 'breath', 'cut', 'trim silence', 'ripple'],
+		args: z.object({
+			...scopeShape,
+			sensitivity,
+			keepSeconds: z
+				.number()
+				.min(0)
+				.max(2)
+				.default(SHORTENED_PAUSE_SECONDS)
+				.describe('Silence kept per pause in seconds; 0 removes completely, default 0.3')
+		}),
+		enabled: (_ctx, args) => needsWords(args),
+		run: async (_ctx, args) => {
+			const found = await suggestions(args, args.sensitivity, true);
+			return cutResult(applySpeechCleanup(found.pause, args.keepSeconds));
+		}
+	}),
+	cleanupKindCommand(
+		'speech.removeRepeats',
+		'repeat',
+		m.video_editor_speech_remove_repeats,
+		'Automatically find and cut repeated words or false starts in itemIds or scope (default timeline) at optional sensitivity, rippling later clips left. Requires transcripts; use speech.suggestCleanup to review candidates first.',
+		['retakes', 'stutter', 'false start', 'duplicate takes', 'cut', 'ripple']
+	),
+	defineEditorCommand({
+		id: 'speech.suggestCleanup',
+		label: m.video_editor_speech_review,
+		scope: 'global',
+		description:
+			'Read-only scan of transcribed clips (itemIds or scope, default timeline) returning filler, pause and repeat cleanup candidates with id, kind, sourceItemId, start/end seconds, text and timelineSeconds. Pass chosen ids to speech.cleanup.',
+		keywords: ['review', 'find fillers', 'find silences', 'find pauses', 'audit speech'],
+		args: z.object({ ...scopeShape, sensitivity }),
+		run: async (_ctx, args) => {
+			const found = await suggestions(args, args.sensitivity, true);
+			const list = (items: readonly SpeechCleanupCandidate[]) =>
+				items.map(({ id, kind, sourceItemId, start, end, text, timelineFrame }) => ({
+					id,
+					kind,
+					sourceItemId,
+					start,
+					end,
+					text,
+					timelineSeconds: timelineFrame / timelineStore.fps
+				}));
+			return {
+				ok: true,
+				fillers: list(found.filler),
+				pauses: list(found.pause),
+				repeats: list(found.repeat)
+			};
+		}
+	}),
+	defineEditorCommand({
+		id: 'speech.cleanup',
+		label: m.video_editor_speech_review,
+		scope: 'global',
+		description:
+			'Cut specific candidateIds returned by speech.suggestCleanup (with optional pauseKeepSeconds, default 0.3) from itemIds or scope (default timeline), rippling later clips left. Returns removedSeconds and removedCount.',
+		keywords: ['apply', 'cut', 'fillers', 'pauses', 'repeats', 'silence', 'ripple'],
+		args: z.object({
+			...scopeShape,
+			sensitivity,
+			candidateIds: z
+				.array(z.string().min(1))
+				.min(1)
+				.describe('Candidate ids returned by speech.suggestCleanup'),
+			pauseKeepSeconds: z
+				.number()
+				.min(0)
+				.max(2)
+				.default(SHORTENED_PAUSE_SECONDS)
+				.describe('Seconds kept in each shortened pause; default 0.3')
+		}),
+		enabled: (_ctx, args) => needsWords(args),
+		run: async (_ctx, args) => {
+			const found = await suggestions(args, args.sensitivity, true);
+			const ids = new Set(args.candidateIds);
+			const chosen = [...found.filler, ...found.pause, ...found.repeat].filter((candidate) =>
+				ids.has(candidate.id)
+			);
+			return cutResult(applySpeechCleanup(chosen, args.pauseKeepSeconds));
+		}
+	}),
+	defineEditorCommand({
+		id: 'speech.copyText',
+		label: m.video_editor_speech_copy_text,
+		scope: 'global',
+		description:
+			'Read the plain-text transcript for itemIds or scope (default timeline) and return it in text (also copies to clipboard in the UI). Read only; requires transcripts.',
+		keywords: ['get transcript', 'extract text', 'script', 'words', 'export text'],
+		args: z.object(scopeShape),
+		enabled: (_ctx, args) => needsWords(args),
+		run: (ctx, args) => {
+			const text = speechPlainText(scopeWords(args));
+			if (ctx.source === 'agent') return { ok: true, text };
+			return writeClipboardText(text).then(
+				(): EditorCommandResult<{ text: string }> => ({
+					ok: true,
+					text,
+					notice: m.video_editor_speech_text_copied(),
+					tone: 'success'
+				}),
+				() => commandFailure('failed', m.interaction_copy_failed())
+			);
+		}
+	}),
+	defineEditorCommand({
+		id: 'captions.export',
+		label: m.video_editor_speech_export_captions,
+		scope: 'global',
+		description:
+			'Generate SRT or WebVTT subtitle text (format srt or vtt, default srt) from transcripts of itemIds or scope (default timeline) and return it in content (downloads in UI). Read only.',
+		keywords: ['subtitles', 'srt', 'vtt', 'download', 'transcript'],
+		args: z.object({
+			...scopeShape,
+			format: z.enum(['srt', 'vtt']).default('srt').describe('Subtitle file format; default srt')
+		}),
+		enabled: (_ctx, args) => needsWords(args),
+		run: (ctx, args) => {
+			const content = speechCaptionFile(scopeWords(args), args.format);
+			if (ctx.source !== 'agent')
+				downloadBlob(
+					new Blob([content], {
+						type: args.format === 'vtt' ? 'text/vtt' : 'application/x-subrip'
+					}),
+					`${captionFileBaseName()}.${args.format}`
+				);
+			return { ok: true, content };
+		}
+	}),
+	defineEditorCommand({
+		id: 'captions.enable',
+		label: m.video_editor_speech_captions,
+		scope: 'global',
+		description:
+			'Generate or turn off synced caption layers from transcripts for itemIds or scope (default timeline); enabled defaults to true. Returns count of affected layers; style them with captions.style. Later clips do not move.',
+		keywords: ['subtitles', 'add captions', 'generate', 'auto captions', 'closed captions'],
+		args: z.object({
+			...scopeShape,
+			enabled: z.boolean().default(true).describe('true to generate captions, false to remove them')
+		}),
+		enabled: (_ctx, args) => !args.enabled || needsWords(args),
+		run: async (_ctx, args) => {
+			try {
+				const count = await setSpeechCaptions(scopeClips(args), args.enabled);
+				return { ok: true, count, changed: count > 0 };
+			} catch (error) {
+				return commandFailure(
+					'failed',
+					toUserMessage(error, m.video_editor_transcribe_unlock_track())
+				);
+			}
+		}
+	}),
+	defineEditorCommand({
+		id: 'captions.style',
+		label: m.video_editor_caption_style,
+		scope: 'global',
+		description:
+			'Style existing caption layers (pass subtitle itemIds, or clip itemIds/scope) with a preset (such as tiktok), wordsPerLine (1 to 12 or null for auto), maxLines (1 to 3), highlight (normal or karaoke), activeColor and activeBackground.',
+		keywords: ['subtitles', 'karaoke', 'tiktok', 'font', 'highlight', 'look'],
+		args: z.object({
+			...scopeShape,
+			preset: z
+				.enum(CAPTION_STYLE_PRESETS.map((preset) => preset.id))
+				.optional()
+				.describe('Caption style preset id'),
+			wordsPerLine: z
+				.number()
+				.int()
+				.min(1)
+				.max(12)
+				.nullable()
+				.optional()
+				.describe('Words per caption line; null resets to auto'),
+			maxLines: z
+				.number()
+				.int()
+				.min(1)
+				.max(3)
+				.optional()
+				.describe('Maximum simultaneous caption lines'),
+			highlight: z.enum(['normal', 'karaoke']).optional().describe('Word highlight mode'),
+			activeColor: z
+				.string()
+				.regex(/^#[0-9a-f]{6}$/i)
+				.optional()
+				.describe('Active spoken word #rrggbb color'),
+			activeBackground: z
+				.string()
+				.regex(/^#[0-9a-f]{6}$/i)
+				.nullable()
+				.optional()
+				.describe('Active word pill #rrggbb color, or null for none')
+		}),
+		run: (_ctx, args) => {
+			const direct = (args.itemIds ?? []).filter(
+				(id) => timelineStore.itemById.get(id)?.type === 'subtitle'
+			);
+			const layers = direct.length
+				? direct
+				: speechCaptionLayers(scopeClips(args)).map((item) => item.id);
+			if (layers.length === 0)
+				return commandFailure('no-captions', m.video_editor_speech_reason_no_captions());
+			const count = styleSpeechCaptions(layers, {
+				preset: args.preset,
+				wordsPerLine: args.wordsPerLine,
+				maxLines: args.maxLines,
+				highlight: args.highlight,
+				activeColor: args.activeColor,
+				activeBackground: args.activeBackground
+			});
+			return { ok: true, count, changed: count > 0 };
+		}
+	})
+];

@@ -1,0 +1,204 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { chromium, expect, test } from "@playwright/test";
+import { authenticatePage, createWorkspace, registerUser } from "./helpers";
+
+test("feedback stays intact while sending and can be edited after a failed attempt", async ({
+  page,
+  request,
+}) => {
+  const { token } = await registerUser(request, `feedback-pending-${randomUUID()}@example.com`);
+  await createWorkspace(request, token, "Studio");
+  await authenticatePage(page, token);
+  const pending = Promise.withResolvers<void>();
+  await page.route("**/api/v1/feedback", async (route) => {
+    await pending.promise;
+    await route.fulfill({ status: 503, json: { detail: "Try later." } });
+  });
+  await page.goto("/publications");
+  await expect(page.getByTestId("sidebar-new-post")).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+Alt+KeyF");
+  await page.getByRole("button", { name: "Skip screenshot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Send feedback" });
+  const text = dialog.getByRole("textbox");
+  await text.fill("The date disappeared.");
+  const sent = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/feedback"));
+  await dialog.getByRole("button", { name: "Send report" }).click();
+  await sent;
+  try {
+    await expect(text).not.toBeEditable({ timeout: 1500 });
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeVisible();
+  } finally {
+    pending.resolve();
+  }
+  await expect(dialog.getByText("Try later.")).toBeVisible();
+  await expect(text).toBeEditable();
+  await expect(text).toHaveValue("The date disappeared.");
+});
+
+test("send feedback marks part of the page before the form opens", async ({ page, request }) => {
+  const auth = await registerUser(request, `feedback-${randomUUID()}@example.com`);
+  await createWorkspace(request, auth.token, "Feedback workspace");
+  await authenticatePage(page, auth.token);
+  const team = "the OpenPost team on Discord";
+  let recipient = team;
+  let submitted: {
+    category?: string;
+    recipient?: string;
+    screenshot?: { data: string };
+    diagnostics?: { failed_requests: unknown[] };
+  } = {};
+  await page.route("**/api/v1/feedback", (route) => {
+    submitted = route.request().postDataJSON();
+    if (submitted.recipient !== recipient) {
+      return route.fulfill({ status: 409, json: { detail: "Recipient changed" } });
+    }
+    return route.fulfill({
+      json: { queued: true, job_id: "job", recipient },
+    });
+  });
+  // An API failure before a reload still counts as a recent error.
+  const failedOnce = page.waitForResponse((response) => response.status() === 500);
+  await page.route(
+    /\/api\/v1\/publications(\?|$)/,
+    (route) => route.fulfill({ status: 500, json: { detail: "e2e failure" } }),
+    { times: 1 },
+  );
+  await page.goto("/publications");
+  await failedOnce;
+  await page.reload();
+  await expect(page.getByTestId("sidebar-new-post")).toBeVisible();
+
+  await page.getByTestId("profile-menu-trigger").click();
+  await page.getByRole("menuitem", { name: /^Send feedback\b/ }).click();
+  const marking = page.getByRole("dialog", { name: "Mark the part you mean" });
+  await expect(marking).toBeVisible();
+  await page.mouse.move(120, 120);
+  await page.mouse.down();
+  await page.mouse.move(420, 320, { steps: 5 });
+  await page.mouse.up();
+
+  const form = page.getByRole("dialog", { name: "Send feedback" });
+  await expect(form).toBeVisible();
+  await expect(marking).toHaveCount(0);
+  await expect(form.getByText(team, { exact: false })).toBeInViewport();
+  const image = form.getByRole("img", { name: "Include a screenshot" });
+  await expect(image).toBeVisible();
+  const screenshot = await image.getAttribute("src");
+  const inspect = form.getByRole("button", { name: "Preview screenshot" });
+  await inspect.click({ timeout: 3000 });
+  const previewDialog = page.getByRole("dialog", { name: "Image preview" });
+  await expect(previewDialog.locator("img")).toHaveAttribute("src", screenshot!);
+  await previewDialog.getByRole("button", { name: "Zoom in" }).click();
+  await expect(previewDialog.getByRole("button", { name: "Zoom out" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(inspect).toBeFocused();
+  await form.getByRole("button", { name: "Mark again" }).click();
+  await expect(marking).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(form).toBeVisible();
+
+  await expect(form.getByRole("radio", { name: "Bug", exact: true })).toBeChecked();
+  await form.getByRole("radio", { name: "Idea", exact: true }).click();
+  await expect(form.getByRole("radio", { name: "Idea", exact: true })).toBeChecked();
+  await form.getByRole("textbox").fill("Remember where I stopped scrolling.");
+  await expect(form.getByRole("textbox")).toBeInViewport({ ratio: 1 });
+
+  await form.getByRole("checkbox", { name: /Include diagnostics/ }).click();
+  await form.getByText("Preview diagnostics").click();
+  // The preview slides open, so its words are readable a moment after the click.
+  await expect.poll(() => form.locator("pre").innerText()).toContain("failed_requests");
+  const preview = JSON.parse(await form.locator("pre").innerText());
+  const send = form.getByRole("button", { name: "Send report" });
+  await expect(send).toBeInViewport({ ratio: 1 });
+  await page.setViewportSize({ width: 390, height: 710 });
+  await expect(send).toBeInViewport({ ratio: 1 });
+  await send.click();
+  await expect(form.getByText("Report received")).toBeVisible();
+  expect(submitted.category).toBe("idea");
+  expect(submitted.screenshot?.data.length).toBeGreaterThan(1000);
+  expect(screenshot).toBe(`data:image/jpeg;base64,${submitted.screenshot?.data}`);
+  expect(submitted.diagnostics?.failed_requests.length).toBeGreaterThan(0);
+  expect(submitted.diagnostics).toEqual(preview);
+  await form.getByRole("button", { name: "Done" }).click();
+  await page.keyboard.press("ControlOrMeta+Alt+KeyF");
+  await marking.getByRole("button", { name: "Skip screenshot" }).click();
+  await expect(form.getByRole("checkbox", { name: /Include diagnostics/ })).not.toBeChecked();
+  await form.getByRole("textbox").fill("A date was missing.");
+  await form.getByRole("button", { name: "Include a screenshot" }).click();
+  await expect(marking).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(form.getByRole("textbox")).toHaveValue("A date was missing.");
+  await expect(image).toHaveCount(0);
+  // The operator changed the destination while this report was open.
+  recipient = "Example support";
+  await page.route("**/api/v1/feedback/config", async (route) => {
+    const config = await route.fetch();
+    return route.fulfill({ json: { ...(await config.json()), recipient } });
+  });
+  await send.click();
+  await expect(form.getByText(/The recipient changed/)).toBeInViewport();
+  await expect(form.getByText(/Example support/)).toBeInViewport();
+  expect(submitted).toEqual({ category: "bug", message: "A date was missing.", recipient: team });
+  await send.click();
+  await expect(form.getByText("Report received")).toBeVisible();
+  expect(submitted).toEqual({ category: "bug", message: "A date was missing.", recipient });
+});
+
+test("the screenshot keeps text on one line in a zoomed window", async ({
+  request,
+  baseURL,
+  launchOptions,
+}, testInfo) => {
+  const { token } = await registerUser(request, `feedback-zoom-${randomUUID()}@example.com`);
+  await createWorkspace(request, token, "Studio");
+  // Browser zoom is a profile setting. Playwright's own scale factor lays text out differently.
+  const profile = testInfo.outputPath("zoomed");
+  await mkdir(`${profile}/Default`, { recursive: true });
+  const level = Math.log(1.1) / Math.log(1.2);
+  await writeFile(
+    `${profile}/Default/Preferences`,
+    JSON.stringify({ partition: { default_zoom_level: { x: level } } }),
+  );
+  const context = await chromium.launchPersistentContext(profile, {
+    ...launchOptions,
+    channel: "chromium",
+    baseURL,
+    viewport: { width: 1905, height: 957 },
+  });
+  try {
+    const page = context.pages()[0]!;
+    await authenticatePage(page, token);
+    await page.goto("/compose");
+    const hint = page.locator('[data-placeholder="Share a launch, lesson or update…"]').first();
+    await expect(hint).toBeVisible();
+    expect(await page.evaluate(() => devicePixelRatio)).toBeCloseTo(1.1);
+    const line = (await hint.boundingBox())!;
+    await page.keyboard.press("ControlOrMeta+Alt+KeyF");
+    const shot = page.getByRole("dialog", { name: "Mark the part you mean" }).locator("img");
+    await expect(shot).toBeVisible();
+    // Writing shows as contrast between neighbouring pixels: some on the line, none under it.
+    const [on, under] = await shot.evaluate((image: HTMLImageElement, line) => {
+      const canvas = document.createElement("canvas");
+      [canvas.width, canvas.height] = [image.naturalWidth, image.naturalHeight];
+      const context = canvas.getContext("2d")!;
+      context.drawImage(image, 0, 0);
+      const scale = image.naturalWidth / image.width;
+      return [line.y, line.y + line.height].map((top) => {
+        const [x, y, width, height] = [line.x, top, line.width, line.height].map((side) =>
+          Math.round(side * scale),
+        );
+        const { data } = context.getImageData(x!, y!, width!, height!);
+        let edges = 0;
+        for (let i = 4; i < data.length; i += 4)
+          if (Math.abs(data[i]! - data[i - 4]!) > 40) edges++;
+        return edges;
+      });
+    }, line);
+    expect(on).toBeGreaterThan(200);
+    expect(under).toBe(0);
+  } finally {
+    await context.close();
+  }
+});

@@ -1,0 +1,14 @@
+{
+  "name": "@openpost/api-contract",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "check": "bun check --no-script"
+  }
+}

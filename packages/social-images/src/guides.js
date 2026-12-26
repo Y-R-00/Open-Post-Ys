@@ -1,0 +1,148 @@
+import { comparisonGuides } from "./comparisons.js";
+
+// Shared by the route manifest and the rendered guides so titles and answers stay together.
+export const marketingGuides = [
+  {
+    slug: "best-social-media-tools-for-solo-founders",
+    thumbnail: "post-preview-generator",
+    reviewedAt: "2026-10-22",
+    pageTitle: "Best social media tools for solo founders - OpenPost",
+    question: "What are the best social media tools for solo founders?",
+    socialDescription:
+      "Compare Buffer, OpenPost, Postiz, and FeedHive against your publishing workflow, account needs, plan limits, and self-hosting costs.",
+    answer:
+      "Pick Buffer to queue finished posts, or FeedHive for AI drafts and team approvals. Pick OpenPost if you make graphics, clips, and per-network posts yourself, or Postiz if you want to self-host.",
+    sections: [
+      {
+        title: "Start with the part of posting that slows you down",
+        text: "Posting two product updates a week isn’t the same job as answering messages all day.",
+        items: [
+          "Finished posts ready to queue: Buffer gives you a queue, calendar, and per-network preview.",
+          "Posts made from product work: OpenPost combines writing, media editing, per-network versions, and automation.",
+          "Self-hosting: compare OpenPost and Postiz, including provider setup and upkeep.",
+          "AI drafts and approvals: compare FeedHive’s approvals, AI credits, and automation.",
+        ],
+      },
+      {
+        title: "FeedHive pairs AI drafting with approvals, priced in euros",
+        text: "FeedHive bundles AI writing, image generation, approvals, and automation, priced in euros by accounts, scheduled posts, and AI credits.",
+        items: [
+          "Creator is €15/month billed yearly (€180/year): 4 social accounts, 30 scheduled posts, a 14-day scheduling window, and 2.5K AI credits/month before temporary promotions. Higher plans raise those limits.",
+          "Lists AI performance prediction, approvals, workflow automations, webhooks, and a REST API. Check which plan includes each.",
+          "Documents MCP access (Claude, ChatGPT) and a CLI. Confirm the plan and permissions needed first.",
+          "Has a 7-day free trial to test whether the credit cap and 14-day window fit your week.",
+        ],
+      },
+      {
+        title: "Add up accounts, AI credits, and self-hosting upkeep",
+        text: "Count your accounts and people against real plan limits. Self-hosting drops the subscription, while you still pay for a server, backups, media storage, provider access, and upkeep. Credit-metered tools like FeedHive also tie drafting volume to your plan.",
+      },
+    ],
+    sources: [
+      {
+        label: "Buffer scheduling documentation",
+        href: "https://support.buffer.com/en-us/articles/scheduling-posts-4Qdld7giAZ",
+      },
+      {
+        label: "Postiz introduction",
+        href: "https://docs.postiz.com/general/introduction",
+      },
+      {
+        label: "FeedHive plans, prices, and limits",
+        href: "https://www.feedhive.com/pricing",
+      },
+      {
+        label: "FeedHive MCP server",
+        href: "https://docs.feedhive.com/mcp",
+      },
+      { label: "FeedHive CLI", href: "https://docs.feedhive.com/cli" },
+      {
+        label: "FeedHive approval workflow",
+        href: "https://docs.feedhive.com/workspace-management/approval-workflow-for-feedhive-teams",
+      },
+    ],
+    next: { label: "See OpenPost’s features", href: "/#features" },
+  },
+  {
+    slug: "turn-product-updates-into-social-media-posts",
+    thumbnail: "thread-splitter",
+    reviewedAt: "2026-09-05",
+    pageTitle: "Turn product updates into social media posts - OpenPost",
+    question: "How do I turn product updates into social media posts?",
+    socialDescription:
+      "Turn one verified product update into destination-specific social posts, with separate text, media, and calls to action.",
+    answer:
+      "Write one plain note on what shipped and who gets it, then reshape it for each network instead of copy-pasting. OpenPost keeps every network’s text and media under one draft, with AI optional and final edits yours.",
+    sections: [
+      {
+        title: "Pull the real details before you open the composer",
+        text: "List what changed, who has access, where to find it, and any limits, plus a screenshot or short recording. That gives you, or an AI draft, real specifics.",
+      },
+      {
+        title: "Turn a release note into a post for each network",
+        text: "Say Billing now exports invoices as CSV. Source note: “You can now export invoices as CSV from Billing. Choose a date range, download the file, and open it in your spreadsheet. Available to workspace admins.”",
+        items: [
+          "Short post: “Invoice CSV export is live. Workspace admins can pick a date range in Billing and download a spreadsheet file.”",
+          "LinkedIn: “Need invoice data in a spreadsheet? Workspace admins can now export a CSV from Billing. Pick a date range, download the file, and open it. Screenshot below shows where to find it.”",
+          "Video: record the export so the output stays readable.",
+          "Verify access limits, factual accuracy, and working links on every version.",
+        ],
+      },
+      {
+        title: "Keep every network’s version on the same draft",
+        text: "Pick your accounts in OpenPost and edit the words and media per network so everything stays under one draft. Buffer’s AI Assistant is another option for rewriting existing text.",
+      },
+    ],
+    sources: [
+      {
+        label: "OpenPost product and workflow",
+        href: "https://github.com/getopenpost/openpost/blob/main/PRODUCT.md",
+      },
+      { label: "Buffer AI Assistant", href: "https://buffer.com/ai-assistant" },
+    ],
+    next: { label: "See how OpenPost works", href: "/#features" },
+  },
+  {
+    slug: "schedule-social-media-posts-on-multiple-platforms",
+    thumbnail: "best-time-to-post-calculator",
+    reviewedAt: "2026-09-05",
+    pageTitle: "Schedule social media posts on multiple platforms - OpenPost",
+    question: "How do I schedule social media posts on multiple platforms?",
+    socialDescription:
+      "Schedule one source idea across several platforms while checking account permissions, media rules, timezones, and partial failures.",
+    answer:
+      "Connect the exact accounts and formats you use, then adjust text, media, and timing per network before queuing. OpenPost keeps those versions on one calendar and shows delivery and retry status for each network.",
+    sections: [
+      {
+        title: "Verify your account type and format before you build a calendar",
+        text: "A logo on a pricing page doesn’t mean every account type or format publishes directly. On Instagram, direct publishing depends on both. Check every network you plan to use.",
+      },
+      {
+        title: "Check every network’s copy, media, and timezone before queuing",
+        text: "Pick your accounts in OpenPost, write the base draft, and check each network’s version and time slot before scheduling.",
+        items: [
+          "Confirm timezone and date, especially around daylight saving changes.",
+          "Check that images and videos match each network’s rules.",
+          "Send a small test post before scheduling a launch.",
+          "After publish, inspect the live post alongside the recorded outcome.",
+        ],
+      },
+      {
+        title: "Know what happens when one network fails mid-publish",
+        text: "One network can fail while others go live. Check what published before retrying so you don’t double-post. OpenPost shows publishing and retry state, though provider capabilities and readiness vary. Buffer’s scheduling guide documents its queue and custom-time workflow to compare.",
+      },
+    ],
+    sources: [
+      {
+        label: "OpenPost provider readiness",
+        href: "https://openpo.st/docs/self-hosting/maintenance",
+      },
+      {
+        label: "Buffer scheduling documentation",
+        href: "https://support.buffer.com/en-us/articles/scheduling-posts-4Qdld7giAZ",
+      },
+    ],
+    next: { label: "Check supported networks", href: "/platforms" },
+  },
+  ...comparisonGuides,
+];

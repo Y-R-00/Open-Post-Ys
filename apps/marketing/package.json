@@ -1,0 +1,56 @@
+{
+	"name": "@openpost/site",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "bun ../../scripts/sync-assets.mjs --surface marketing && bun ../../scripts/generate-social-images.mjs --surface marketing && bun scripts/sync-static-404.mjs && vite dev --host 0.0.0.0 --port 4322",
+		"build": "sh -c 'bun run --cwd ../web sync & p1=$!; bun ../../scripts/check-public-telemetry-env.mjs & p2=$!; bun ../../scripts/sync-assets.mjs --surface marketing & p3=$!; bun ../../scripts/generate-social-images.mjs --surface marketing & p4=$!; bun scripts/sync-static-404.mjs & p5=$!; wait $p1; s1=$?; wait $p2; s2=$?; wait $p3; s3=$?; wait $p4; s4=$?; wait $p5; s5=$?; exit $((s1 || s2 || s3 || s4 || s5))' && vite build && sh -c 'bun ../../scripts/immutable-frontend-assets.mjs marketing & p1=$!; bun ../../scripts/generate-agent-surfaces.mjs --surface marketing & p2=$!; bun scripts/check-social-metadata-output.mjs & p3=$!; wait $p1; s1=$?; wait $p2; s2=$?; wait $p3; s3=$?; exit $((s1 || s2 || s3))' && bun scripts/check-routing-output.mjs",
+		"preview": "vite preview --host 0.0.0.0 --port 4322",
+		"test:server": "bun test --path-ignore-patterns '**/*.svelte.test.ts' src",
+		"test:browser": "vitest run --project browser",
+		"test": "bun run test:server && bun run test:browser",
+		"check": "if [ \"${OPENPOST_CHECK_PREPARED:-0}\" != 1 ]; then bun run --cwd ../web generate:i18n; fi && bun ../../scripts/sync-logo-icon-metadata.mjs --check-catalog && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && bun scripts/sync-static-404.mjs --check"
+	},
+	"dependencies": {
+		"@fontsource-variable/geist": "^5.3.0",
+		"@fontsource-variable/geist-mono": "^5.2.8",
+		"@fontsource-variable/manrope": "^5.2.8",
+		"@fontsource/roboto": "^5.3.0",
+		"@lucide/svelte": "^0.577.0",
+		"@mediabunny/aac-encoder": "1.54.0",
+		"@mediabunny/mp3-encoder": "1.54.0",
+		"@openpost/changelog": "workspace:*",
+		"@openpost/dither": "workspace:*",
+		"@openpost/draft-transfer": "workspace:*",
+		"@openpost/legal-policy": "workspace:*",
+		"@openpost/plan-catalog": "workspace:*",
+		"@openpost/platform-text": "workspace:*",
+		"@openpost/social-images": "workspace:*",
+		"@openpost/social-preview": "workspace:*",
+		"@openpost/telemetry": "workspace:*",
+		"@openpost/ui": "workspace:*",
+		"@openpost/web": "workspace:*",
+		"fuse.js": "^7.5.0",
+		"mediabunny": "1.54.0",
+		"mode-watcher": "^1.1.0",
+		"rough-notation": "^0.5.1"
+	},
+	"devDependencies": {
+		"@sveltejs/adapter-static": "^4.0.1",
+		"@sveltejs/kit": "^3.4.1",
+		"@sveltejs/vite-plugin-svelte": "^7.3.1",
+		"@tailwindcss/forms": "^0.5.11",
+		"@tailwindcss/typography": "^0.5.19",
+		"@tailwindcss/vite": "^4.3.4",
+		"svelte": "^5.57.3",
+		"svelte-check": "4.7.9",
+		"tailwindcss": "^4.3.4",
+		"tw-animate-css": "^1.4.0",
+		"typescript": "^6.0.3",
+		"vite": "^8.3.7",
+		"vitest-browser-svelte": "^2.2.1"
+	},
+	"imports": {
+		"#lib/*": "@openpost/web/lib/*"
+	}
+}

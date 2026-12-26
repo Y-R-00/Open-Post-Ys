@@ -1,0 +1,21 @@
+{
+	"useTabs": true,
+	"singleQuote": true,
+	"trailingComma": "none",
+	"printWidth": 100,
+	"sortPackageJson": false,
+	"sortTailwindcss": {
+		"stylesheet": "./src/routes/layout.css"
+	},
+	"svelte": {},
+	"ignorePatterns": [
+		".agents/",
+		"package-lock.json",
+		"bun.lock",
+		"yarn.lock",
+		"bun.lockb",
+		"/static/",
+		".devenv/",
+		"project.inlang/"
+	]
+}
